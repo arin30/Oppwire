@@ -4,7 +4,7 @@ import base64
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db import utcnow
@@ -117,8 +117,21 @@ def list_posts(
         stmt = stmt.where(Post.source == source)
     if category:
         stmt = stmt.where(func.coalesce(Feedback.category, Classification.category) == category)
-    if min_priority:  # shortcut: filters the stored value, not the corrected or shifted one; the app does not use it
-        stmt = stmt.where(Classification.priority >= min_priority)
+    if min_priority:
+        # Match effective() in SQL so filtering happens before the page limit.
+        base = case(BASE_PRIORITY, value=Feedback.category, else_=Classification.priority)
+        corrected_priority = case(
+            (and_(Feedback.category.is_not(None), Feedback.category != Classification.category),
+             case((Feedback.category == "noise", 1),
+                  (Classification.priority < base, base), else_=Classification.priority)),
+            else_=Classification.priority,
+        )
+        shifted = corrected_priority + Post.taste
+        displayed_priority = case(
+            (func.coalesce(Feedback.category, Classification.category) == "noise", corrected_priority),
+            (shifted < 1, 1), (shifted > 5, 5), else_=shifted,
+        )
+        stmt = stmt.where(displayed_priority >= min_priority)
     if q:
         pat = _like(q)
         stmt = stmt.where(or_(Post.text.like(pat, escape="\\"), Post.author.like(pat, escape="\\")))

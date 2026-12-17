@@ -45,3 +45,46 @@ def test_filters(client, dev, admin, app):
     assert client.get("/admin/posts", params={"min_priority": 5}, headers=admin).json()["items"] == []
     assert client.get("/admin/posts", params={"min_priority": 9}, headers=admin).status_code == 422
     assert client.get("/admin/posts", params={"cursor": "garbage"}, headers=admin).status_code == 400
+
+
+def test_priority_filter_matches_displayed_feedback_and_taste(client, dev, admin, app):
+    from oppwire.models import Feedback, Post
+
+    cases = [
+        ("noise", 1, "opportunity", 0),  # feedback raises priority
+        ("event", 5, "noise", 4),        # corrected noise ignores learned taste
+        ("event", 4, None, -3),           # learned taste lowers priority
+        ("news", 2, None, 2),             # learned taste raises priority
+        ("opportunity", 5, "news", 2),  # correction never lowers a non-noise base
+        ("event", 5, None, 4),            # clamp at five
+        ("news", 2, None, -4),            # clamp at one
+        ("noise", 1, "noise", 4),        # unchanged noise also ignores taste
+    ]
+    client.post("/ingest", json={"posts": [make_post(i) for i in range(len(cases) + 1)]}, headers=dev)
+    items = client.get("/admin/posts", headers=admin).json()["items"]
+    with app.state.session_factory() as s:
+        for post, (category, priority, correction, taste) in zip(items, cases):
+            s.add(Classification(post_id=post["id"], provider="builtin", category=category,
+                                 priority=priority, summary="s", tags=[], confidence=0.9,
+                                 created_at=utcnow(), is_current=True))
+            s.get(Post, post["id"]).taste = taste
+            if correction is not None:
+                s.add(Feedback(post_id=post["id"], category=correction))
+        s.commit()
+    displayed = client.get("/admin/posts", headers=admin).json()["items"]
+    for threshold in range(1, 6):
+        expected = [post["id"] for post in displayed
+                    if post["classification"] and post["classification"]["priority"] >= threshold]
+        seen, cursor = [], None
+        while True:
+            params = {"min_priority": threshold, "limit": 1}
+            if cursor:
+                params["cursor"] = cursor
+            response = client.get("/admin/posts", params=params, headers=admin)
+            assert response.status_code == 200
+            page = response.json()
+            seen.extend(post["id"] for post in page["items"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert seen == expected
